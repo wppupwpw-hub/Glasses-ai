@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>الإرشاد بالخرائط — نظارات إرشاد</title>
+<meta name="theme-color" content="#0f3d5e">
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
+<style>
+:root{--navy:#0f3d5e;--amber:#f5a623;--ink:#14212b;--mute:#5d6b76;--bg:#eef4fa;--line:#cfdbe6;--red:#c0392b}
+*{box-sizing:border-box}
+body{margin:0;font-family:Cairo,Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:18px;line-height:1.7}
+header{background:var(--navy);color:#fff;padding:18px 20px}
+header h1{margin:0;font-size:24px;font-weight:800}
+header a{color:var(--amber)}
+main{max-width:920px;margin:0 auto;padding:16px}
+section{background:#fff;border:2px solid var(--line);border-radius:14px;padding:16px;margin-bottom:16px}
+label{display:block;font-weight:600;margin-bottom:4px}
+input{width:100%;padding:14px;font:inherit;border:2px solid var(--line);border-radius:10px}
+input:focus,button:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+.btns{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+@media(max-width:560px){.btns{grid-template-columns:1fr}}
+button{font:inherit;font-weight:600;border:0;border-radius:12px;padding:16px;min-height:64px;cursor:pointer;background:var(--navy);color:#fff}
+button.amber{background:var(--amber);color:#2b1d00}
+button.stop{background:var(--red)}
+button.chip{min-height:48px;padding:8px 16px;background:#fff;color:var(--navy);border:2px solid var(--navy);margin:8px 8px 0 0}
+#status{font-size:22px;font-weight:800;color:var(--navy);margin:0 0 12px}
+#next{font-size:26px;font-weight:800;margin:0}
+#map{direction:ltr;height:42vh;min-height:280px;border-radius:14px;border:2px solid var(--line);margin-bottom:16px}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<header><h1>الإرشاد بالخرائط</h1><a href="/">العودة إلى لوحة التحكم</a></header>
+<main>
+  <p id="status" role="status" aria-live="polite">جارٍ تحميل الخريطة…</p>
+
+  <section>
+    <label for="dest">الوجهة (عنوان أو اسم مكان)</label>
+    <input id="dest" autocomplete="off">
+    <div class="btns">
+      <button id="micBtn" class="amber">قل الوجهة</button>
+      <button id="goBtn">ابدأ المشي</button>
+      <button id="stopBtn" class="stop">إيقاف</button>
+    </div>
+    <div id="saved" aria-label="وجهاتك المحفوظة"></div>
+  </section>
+
+  <section>
+    <small>آخر تعليمة</small>
+    <p id="next">—</p>
+    <div class="btns" style="grid-template-columns:1fr 1fr"><button id="repeatBtn">كرّر</button><button id="dirBtn" class="amber">أين أتجه؟</button></div>
+  </section>
+
+  <div id="map" aria-label="خريطة المسار"></div>
+  <small>الخريطة والمسارات من مشروع OpenStreetMap. أوامر الصوت: «كرر» · «كم بقي» · «أين أتجه» · «توقف» · «نعم» لبدء المسار بعد نطق الوجهة. أبقِ الشاشة مفتوحة أثناء المشي.</small>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let map, routeLine, destMarker, meMarker, watchId = null, wakeLock = null;
+let routePts = [], compass = null, prevFix = null, lastHead = null, lastSayAt = 0, lastGuide = { cat: '', t: 0 }, lastReroute = 0, steps = [], idx = 1, dest = null, destText = '', navigating = false, pre = false, offCount = 0, lastPos = null, lastSaid = '';
+
+// ---------- النطق ----------
+let arVoice = null;
+const pickVoice = () => { arVoice = speechSynthesis.getVoices().find((v) => v.lang.toLowerCase().startsWith('ar')) || null; };
+speechSynthesis.onvoiceschanged = pickVoice; pickVoice();
+
+let sayTimer = null;
+function say(text, urgent = true) {
+  lastSaid = text; lastSayAt = Date.now(); $('next').textContent = text;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = 'ar'; if (arVoice) u.voice = arVoice; u.rate = 0.95;
+  if (urgent) {
+    // تأخير بسيط بعد الإلغاء، وإلا يضيع النطق الجديد في أندرويد
+    clearTimeout(sayTimer); speechSynthesis.cancel();
+    sayTimer = setTimeout(() => speechSynthesis.speak(u), 150);
+  } else speechSynthesis.speak(u);
+}
+const status = (t) => { $('status').textContent = t; };
+
+// ---------- هندسة ----------
+const R = 6371000, rad = Math.PI / 180;
+function dist(a, b) {
+  const dLat = (b.lat - a.lat) * rad, dLng = (b.lng - a.lng) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * rad) * Math.cos(b.lat * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function distToSeg(p, a, b) {
+  const k = Math.cos(p.lat * rad);
+  const px = (p.lng - a.lng) * rad * k * R, py = (p.lat - a.lat) * rad * R;
+  const bx = (b.lng - a.lng) * rad * k * R, by = (b.lat - a.lat) * rad * R;
+  const l2 = bx * bx + by * by;
+  const t = l2 ? Math.max(0, Math.min(1, (px * bx + py * by) / l2)) : 0;
+  return Math.hypot(px - t * bx, py - t * by);
+}
+const bearing = (a, b) => {
+  const dl = (b.lng - a.lng) * rad;
+  const y = Math.sin(dl) * Math.cos(b.lat * rad);
+  const x = Math.cos(a.lat * rad) * Math.sin(b.lat * rad) - Math.sin(a.lat * rad) * Math.cos(b.lat * rad) * Math.cos(dl);
+  return (Math.atan2(y, x) / rad + 360) % 360;
+};
+// نقطة على المسار أمامك بنحو 25 مترًا
+function aheadPoint(me, look = 25) {
+  let bj = 1, bd = Infinity;
+  for (let j = 1; j < routePts.length; j++) { const d = distToSeg(me, routePts[j - 1], routePts[j]); if (d < bd) { bd = d; bj = j; } }
+  for (let j = bj; j < routePts.length; j++) if (dist(me, routePts[j]) >= look) return routePts[j];
+  return routePts[routePts.length - 1];
+}
+function offRoute(p) {
+  let m = Infinity;
+  for (const s of steps) for (let i = 1; i < s.path.length; i++) m = Math.min(m, distToSeg(p, s.path[i - 1], s.path[i]));
+  return m;
+}
+const fmt = (m) => (m >= 1000 ? (m / 1000).toFixed(1).replace('.0', '') + ' كيلومتر' : Math.max(10, Math.round(m / 10) * 10) + ' مترًا');
+const withLen = (i) => steps[i].text + (i < steps.length - 1 ? `، ثم استمر ${fmt(steps[i].len)}` : '');
+
+// ---------- التوجيه المستمر: اتجه يمينًا / يسارًا ----------
+function onOrient(e) {
+  if (typeof e.webkitCompassHeading === 'number') compass = e.webkitCompassHeading; // iOS
+  else if (e.absolute && typeof e.alpha === 'number') compass = (360 - e.alpha) % 360; // أندرويد
+}
+async function startCompass() {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission &&
+        (await DeviceOrientationEvent.requestPermission()) !== 'granted') return;
+    addEventListener('deviceorientationabsolute', onOrient, true);
+    addEventListener('deviceorientation', onOrient, true);
+  } catch {}
+}
+// أثناء المشي نعتمد اتجاه الحركة الفعلي (GPS)، وعند الوقوف نعتمد البوصلة
+function currentHeading(me, c) {
+  if (c.speed > 0.8 && c.heading != null && !isNaN(c.heading)) return c.heading;
+  if (prevFix && dist(prevFix, me) >= 5) { const h = bearing(prevFix, me); prevFix = me; return h; }
+  prevFix ??= me;
+  return compass;
+}
+function guide(me, head) {
+  if (head == null || !routePts.length) return;
+  const diff = ((bearing(me, aheadPoint(me)) - head + 540) % 360) - 180, a = Math.abs(diff);
+  const side = diff > 0 ? 'يمينًا' : 'يسارًا';
+  let cat, text;
+  if (a < 25) { cat = 'ok'; text = 'اتجاهك صحيح، استمر للأمام'; }
+  else if (a < 60) { cat = 's' + side; text = `انحرف قليلًا ${side}`; }
+  else if (a < 135) { cat = 't' + side; text = `اتجه ${side}`; }
+  else { cat = 'back'; text = 'استدر للخلف'; }
+  const now = Date.now();
+  if (now - lastSayAt < 4000) return; // لا نقاطع تعليمة المنعطف
+  if (cat === 'ok') { if (lastGuide.cat !== 'ok') say(text); }
+  else if (cat !== lastGuide.cat || now - lastGuide.t > 10000) say(text);
+  else return;
+  lastGuide = { cat, t: now };
+}
+function forceGuide() {
+  if (!navigating || !lastPos) return say('ابدأ المشي أولًا');
+  if (lastHead == null) return say('تحرّك بضع خطوات ليتحدد اتجاهك');
+  lastGuide = { cat: '', t: 0 }; lastSayAt = 0; guide(lastPos, lastHead);
+}
+
+// ---------- البحث عن العنوان (Nominatim) ----------
+async function geocode(q, near) {
+  const p = new URLSearchParams({ format: 'jsonv2', q, limit: '1', 'accept-language': 'ar' });
+  if (near) { const e = 0.5; p.set('viewbox', `${near.lng - e},${near.lat + e},${near.lng + e},${near.lat - e}`); } // تفضيل النتائج القريبة
+  const r = await fetch('https://nominatim.openstreetmap.org/search?' + p);
+  if (!r.ok) throw new Error('geocode ' + r.status);
+  const j = await r.json();
+  return j[0] ? { lat: +j[0].lat, lng: +j[0].lon, name: j[0].name || j[0].display_name.split(',')[0], full: j[0].display_name } : null;
+}
+
+// ---------- تحويل خطوات OSRM إلى تعليمات عربية ----------
+const SIDE = { left: 'يسارًا', right: 'يمينًا', 'slight left': 'قليلًا إلى اليسار', 'slight right': 'قليلًا إلى اليمين', 'sharp left': 'بشدة إلى اليسار', 'sharp right': 'بشدة إلى اليمين' };
+function arText(st) {
+  const { type, modifier: mod, exit } = st.maneuver;
+  const on = st.name ? ` على ${st.name}` : '', to = st.name ? ` إلى ${st.name}` : '';
+  if (type === 'arrive') return 'وصلت إلى وجهتك';
+  if (type === 'depart') return 'ابدأ المشي' + on;
+  if (type === 'roundabout' || type === 'rotary') return 'ادخل الدوّار' + (exit ? ` وخذ المخرج رقم ${exit}` : '') + to;
+  if (type === 'exit roundabout' || type === 'exit rotary') return 'اخرج من الدوّار' + to;
+  if (mod === 'uturn') return 'استدر للخلف';
+  if (type === 'fork') return 'عند التفرع، خذ المسار ' + (/left/.test(mod) ? 'الأيسر' : /right/.test(mod) ? 'الأيمن' : 'الأوسط') + to;
+  if (!mod || mod === 'straight') return 'استمر للأمام' + on;
+  const verb = mod.startsWith('slight') ? 'انحرف' : 'انعطف';
+  return (type === 'end of road' ? 'في نهاية الطريق، ' : '') + `${verb} ${SIDE[mod] || ''}` + to;
+}
+
+// ---------- المسار (OSRM للمشاة) ----------
+const ROUTER = 'https://routing.openstreetmap.de/routed-foot/route/v1/foot/';
+async function route(origin, target, first) {
+  try {
+    const r = await fetch(`${ROUTER}${origin.lng},${origin.lat};${target.lng},${target.lat}?overview=full&geometries=geojson&steps=true`);
+    if (!r.ok) throw new Error('route ' + r.status);
+    const j = await r.json();
+    const rt = j.routes?.[0];
+    if (j.code !== 'Ok' || !rt) throw new Error('no route');
+    const raw = rt.legs[0].steps.filter((s, i, a) => s.distance > 0 || i === 0 || i === a.length - 1);
+    steps = raw.map((s) => ({
+      text: arText(s), len: s.distance,
+      start: { lat: s.maneuver.location[1], lng: s.maneuver.location[0] },
+      path: s.geometry.coordinates.map(([lng, lat]) => ({ lat, lng })),
+    }));
+    steps[0].path.unshift(origin); // المسار يبدأ من موقعك الفعلي لا من أقرب طريق مرسوم
+    dest = target;
+    const pts = rt.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
+    pts.unshift([origin.lat, origin.lng]);
+    routeLine?.remove(); destMarker?.remove();
+    routeLine = L.polyline(pts, { color: '#0f3d5e', weight: 6, opacity: 0.85 }).addTo(map);
+    destMarker = L.circleMarker([target.lat, target.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#c0392b', fillOpacity: 1 }).addTo(map);
+    if (first) map.fitBounds(routeLine.getBounds(), { padding: [30, 30] });
+    routePts = [origin, ...rt.geometry.coordinates.map(([lng, lat]) => ({ lat, lng }))];
+    if (first) { lastGuide = { cat: '', t: 0 }; prevFix = null; }
+    idx = 1; pre = false; offCount = 0; navigating = true;
+    if (first && target.full) status('الوجهة: ' + target.full);
+    say((first ? `المسافة الكلية ${fmt(rt.distance)}${target.name ? ' إلى ' + target.name : ''}. ` : 'ابتعدت عن المسار، أعدت حساب المسار. ') + withLen(0));
+    startWatch();
+  } catch (e) {
+    console.error(e);
+    say('لم أجد مسار مشي إلى هذه الوجهة، جرّب وصفًا آخر');
+  }
+}
+
+function startNav() {
+  const q = $('dest').value.trim();
+  if (!q) return say('قل الوجهة أولًا');
+  if (!navigator.geolocation) return say('المتصفح لا يدعم تحديد الموقع');
+  if (!map) return say('الخريطة لم تحمّل بعد');
+  startCompass();
+  say('جارٍ تحديد موقعك');
+  navigator.geolocation.getCurrentPosition(
+    async (p) => {
+      const me = { lat: p.coords.latitude, lng: p.coords.longitude };
+      try {
+        if (!(dest && destText === q)) {
+          const g = await geocode(q, me);
+          if (!g) return say('لم أجد هذه الوجهة، جرّب وصفًا آخر');
+          dest = g; destText = q;
+        }
+      } catch (e) { console.error(e); return say('تعذّر البحث عن الوجهة، تحقق من الاتصال'); }
+      route(me, dest, true);
+    },
+    () => say('تعذّر تحديد موقعك، فعّل خدمة الموقع'),
+    { enableHighAccuracy: true, timeout: 15000 });
+}
+
+async function startWatch() {
+  if (watchId === null) watchId = navigator.geolocation.watchPosition(onPos, () => say('فقدت إشارة الموقع'), { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+}
+
+function onPos(pos) {
+  const c = pos.coords;
+  const me = { lat: c.latitude, lng: c.longitude };
+  lastPos = me;
+  meMarker ??= L.circleMarker([me.lat, me.lng], { radius: 9, color: '#fff', weight: 3, fillColor: '#2a7bdc', fillOpacity: 1 }).addTo(map);
+  meMarker.setLatLng([me.lat, me.lng]); map.panTo([me.lat, me.lng]);
+  if (!navigating) return;
+  status(`دقة الموقع ${Math.round(c.accuracy)} م`);
+  if (c.accuracy > 50) return; // إشارة ضعيفة: لا نقرر بناءً عليها
+  const head = currentHeading(me, c); lastHead = head;
+
+  if (dist(me, dest) <= 15) { say('وصلت إلى وجهتك'); stopNav(); return; }
+
+  if (offRoute(me) > 40) {
+    // لا نعيد الحساب أكثر من مرة كل 30 ثانية
+    if (++offCount >= 3 && Date.now() - lastReroute > 30000) { offCount = 0; lastReroute = Date.now(); route(me, dest, false); return; }
+  } else offCount = 0;
+
+  if (idx < steps.length) {
+    const d = dist(me, steps[idx].start);
+    if (d <= 15) { say(withLen(idx)); idx++; pre = false; }
+    else if (d <= 50 && !pre) { say(`بعد ${fmt(d)}، ${steps[idx].text}`, false); pre = true; }
+  }
+  guide(me, head);
+}
+
+function stopNav() {
+  navigating = false;
+  if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  wakeLock?.release?.().catch(() => {}); wakeLock = null;
+  routePts = []; lastHead = null;
+  routeLine?.remove(); routeLine = null; destMarker?.remove(); destMarker = null;
+}
+
+// ---------- الأوامر الصوتية ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+function handleVoice(t) {
+  t = t.trim();
+  if (/كرر/.test(t)) return say(lastSaid);
+  if (/أين أتجه|اتجاهي/.test(t)) return forceGuide();
+  if (/كم بقي/.test(t)) return say(lastPos && dest ? `بقي ${fmt(dist(lastPos, dest))} تقريبًا` : 'لا يوجد مسار نشط');
+  if (/توقف|إيقاف/.test(t)) { stopNav(); return say('تم إيقاف الإرشاد'); }
+  if (/^(نعم|ابدأ)/.test(t)) return startNav();
+  $('dest').value = t;
+  say(`الوجهة: ${t}. قل نعم للبدء`);
+}
+$('micBtn').onclick = () => {
+  if (!SR) return say('المتصفح لا يدعم التعرف على الصوت، اكتب الوجهة');
+  speechSynthesis.cancel();
+  const r = new SR(); r.lang = 'ar'; r.interimResults = false;
+  r.onresult = (e) => handleVoice(e.results[0][0].transcript);
+  r.onerror = () => say('لم أسمعك، حاول مرة أخرى');
+  r.start();
+};
+$('goBtn').onclick = startNav;
+$('stopBtn').onclick = () => { stopNav(); say('تم إيقاف الإرشاد'); };
+$('dirBtn').onclick = forceGuide;
+$('repeatBtn').onclick = () => say(lastSaid || 'لا توجد تعليمة بعد');
+document.addEventListener('visibilitychange', () => { if (navigating && document.visibilityState === 'visible') startWatch(); });
+
+// ---------- تحميل الخريطة (OpenStreetMap) ----------
+function init() {
+  map = L.map('map', { zoomControl: true }).setView([30, 10], 3);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">مساهمو OpenStreetMap</a>',
+  }).addTo(map);
+  navigator.geolocation?.getCurrentPosition((p) => map.setView([p.coords.latitude, p.coords.longitude], 16));
+  status('الخريطة جاهزة');
+}
+
+(async () => {
+  if (typeof L === 'undefined') status('تعذّر تحميل مكتبة الخريطة');
+  else init();
+
+  // وجهاتك المحفوظة من لوحة التحكم (إن كنت مسجّلًا)
+  try {
+    const r = await fetch('/api/places', { credentials: 'same-origin' });
+    if (!r.ok) return;
+    for (const p of (await r.json()).filter((x) => x.kind === 'outdoor')) {
+      const b = document.createElement('button'); b.className = 'chip'; b.textContent = p.name;
+      b.onclick = () => { $('dest').value = p.address || p.name; startNav(); };
+      $('saved').append(b);
+    }
+  } catch {}
+})();
+</script>
+</body>
+</html>

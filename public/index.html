@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نظارات إرشاد — لوحة المستخدم</title>
+<meta name="theme-color" content="#0f3d5e">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--navy:#0f3d5e;--amber:#f5a623;--ink:#14212b;--mute:#5d6b76;--bg:#eef4fa;--card:#fff;--line:#cfdbe6;--red:#c0392b;--green:#1f8a4c}
+*{box-sizing:border-box}
+body{margin:0;font-family:Cairo,Tahoma,Arial,sans-serif;background:var(--bg);color:var(--ink);font-size:18px;line-height:1.7}
+header{background:var(--navy);color:#fff;padding:22px 20px}
+header h1{margin:0;font-size:26px;font-weight:800}
+header p{margin:2px 0 0;color:#bcd2e4;font-size:16px}
+main{max-width:920px;margin:0 auto;padding:20px}
+section{background:var(--card);border:2px solid var(--line);border-radius:14px;padding:20px;margin-bottom:20px}
+h2{margin:0 0 12px;font-size:21px;color:var(--navy)}
+label{display:block;font-weight:600;margin:10px 0 4px}
+input,select{width:100%;padding:12px 14px;font:inherit;border:2px solid var(--line);border-radius:10px;background:#fff;color:var(--ink)}
+input:focus,select:focus,button:focus-visible{outline:3px solid var(--amber);outline-offset:2px}
+button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 20px;cursor:pointer;background:var(--navy);color:#fff;margin-top:14px}
+button.ghost{background:transparent;color:var(--navy);border:2px solid var(--navy)}
+button.del{background:transparent;color:var(--red);border:2px solid var(--red);padding:6px 14px;margin:0}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:640px){.row{grid-template-columns:1fr}}
+ul{list-style:none;padding:0;margin:16px 0 0}
+li{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-top:1px solid var(--line)}
+li small{display:block;color:var(--mute)}
+.empty{color:var(--mute)}
+#msg{min-height:1.7em;font-weight:600}
+#msg.err{color:var(--red)} #msg.ok{color:var(--green)}
+.top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.top button{margin:0}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>نظارات إرشاد</h1>
+  <p>إدارة جهات الاتصال الموثوقة والوجهات المحفوظة</p>
+  <p><a href="/navigate.html" style="color:#f5a623">الإرشاد بالخرائط (صوت + خريطة OpenStreetMap)</a></p>
+</header>
+<main>
+  <p id="msg" role="status" aria-live="polite"></p>
+
+  <section id="login">
+    <h2>تسجيل الدخول</h2>
+    <label for="email">البريد الإلكتروني</label>
+    <input id="email" type="email" inputmode="email" autocomplete="email" dir="ltr" placeholder="name@example.com">
+    <button id="loginBtn">ادخل</button>
+  </section>
+
+  <div id="app" hidden>
+    <section>
+      <div class="top"><h2 id="who" style="margin:0"></h2><button id="logoutBtn" class="ghost">خروج</button></div>
+    </section>
+
+    <section>
+      <h2>جهات الاتصال الموثوقة</h2>
+      <p class="empty">يتصل بها المستخدم عند قول «ساعدني» أو الضغط المطوّل على الزر.</p>
+      <form id="contactForm">
+        <div class="row">
+          <div><label for="cName">الاسم</label><input id="cName" required></div>
+          <div><label for="cPhone">الهاتف</label><input id="cPhone" type="tel" dir="ltr" required></div>
+        </div>
+        <label for="cRel">الصلة (اختياري)</label><input id="cRel" placeholder="أخ، جار، صديق…">
+        <button type="submit">أضف جهة اتصال</button>
+      </form>
+      <ul id="contactList"></ul>
+    </section>
+
+    <section>
+      <h2>الوجهات المحفوظة</h2>
+      <form id="placeForm">
+        <div class="row">
+          <div><label for="pName">اسم المكان</label><input id="pName" required></div>
+          <div><label for="pKind">النوع</label>
+            <select id="pKind"><option value="outdoor">خارجي (على الخريطة)</option><option value="indoor">داخلي (البيت)</option></select></div>
+        </div>
+        <label for="pAddr">العنوان أو الوصف (اختياري)</label><input id="pAddr">
+        <button type="submit">أضف وجهة</button>
+      </form>
+      <ul id="placeList"></ul>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const msg = (t, cls = '') => { $('msg').textContent = t; $('msg').className = cls; };
+
+async function api(path, method = 'GET', body) {
+  const r = await fetch(path, {
+    method, credentials: 'same-origin',
+    headers: body ? { 'content-type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw Object.assign(new Error(data.error || 'حدث خطأ'), { status: r.status });
+  return data;
+}
+
+function renderList(el, rows, line1, line2, path) {
+  el.replaceChildren();
+  if (!rows.length) { const li = document.createElement('li'); li.className = 'empty'; li.textContent = 'لا يوجد شيء بعد.'; el.append(li); return; }
+  for (const r of rows) {
+    const li = document.createElement('li');
+    const info = document.createElement('div');
+    info.textContent = line1(r);
+    const sub = document.createElement('small'); sub.textContent = line2(r); info.append(sub);
+    const b = document.createElement('button'); b.className = 'del'; b.textContent = 'حذف';
+    b.setAttribute('aria-label', 'حذف ' + line1(r));
+    b.onclick = async () => { try { await api(`${path}?id=${r.id}`, 'DELETE'); load(); } catch (e) { msg(e.message, 'err'); } };
+    li.append(info, b); el.append(li);
+  }
+}
+
+async function load() {
+  const [c, p] = await Promise.all([api('/api/contacts'), api('/api/places')]);
+  renderList($('contactList'), c, (r) => r.name, (r) => [r.phone, r.relation].filter(Boolean).join(' — '), '/api/contacts');
+  renderList($('placeList'), p, (r) => r.name, (r) => (r.kind === 'indoor' ? 'داخلي' : 'خارجي') + (r.address ? ' — ' + r.address : ''), '/api/places');
+}
+
+function show(user) {
+  $('login').hidden = !!user; $('app').hidden = !user;
+  if (user) { $('who').textContent = user.email; load().catch((e) => msg(e.message, 'err')); }
+}
+
+$('loginBtn').onclick = async () => {
+  try { const r = await api('/api/auth/login', 'POST', { email: $('email').value });
+    msg(''); show(r.user);
+  } catch (e) { msg(e.message, 'err'); }
+};
+$('logoutBtn').onclick = async () => { await api('/api/auth/logout', 'POST'); show(null); };
+
+$('contactForm').onsubmit = async (e) => { e.preventDefault();
+  try { await api('/api/contacts', 'POST', { name: $('cName').value, phone: $('cPhone').value, relation: $('cRel').value });
+    e.target.reset(); msg('تمت إضافة جهة الاتصال.', 'ok'); load(); } catch (er) { msg(er.message, 'err'); } };
+$('placeForm').onsubmit = async (e) => { e.preventDefault();
+  try { await api('/api/places', 'POST', { name: $('pName').value, kind: $('pKind').value, address: $('pAddr').value });
+    e.target.reset(); msg('تمت إضافة الوجهة.', 'ok'); load(); } catch (er) { msg(er.message, 'err'); } };
+
+api('/api/me').then(show).catch(() => show(null));
+</script>
+</body>
+</html>
